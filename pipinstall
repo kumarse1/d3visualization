@@ -1,0 +1,11 @@
+pip install streamlit           # Web app framework
+pip install pandas             # Data manipulation and analysis
+pip install numpy              # Numerical computing
+pip install plotly             # Interactive charts and graphs
+pip install requests           # HTTP requests for LLM API calls
+Excel Support:
+bash
+pip install openpyxl           # Read/write Excel files (.xlsx)
+pip install xlrd               # Read older Excel files (.xls) - optional
+Optional (for enhanced functionality):
+bashpip install streamlit-plotly-events  # Interactive Plotly events (if you want to add late
