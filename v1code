@@ -1,0 +1,405 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import streamlit.components.v1 as components
+import json
+import requests
+from datetime import datetime, timedelta
+import plotly.express as px
+import plotly.graph_objects as go
+from requests.auth import HTTPBasicAuth
+
+# =============================================================================
+# LLM Configuration - EASILY CHANGEABLE
+# =============================================================================
+LLM_CONFIG = {
+    "API_URL": "https://api.anthropic.com/v1/messages",  # Change to your LLM endpoint
+    "MODEL": "claude-sonnet-4-20250514",  # Change model as needed
+    "USERNAME": "your_username_here",  # Replace with actual username if needed
+    "PASSWORD": "your_password_here",  # Replace with actual password if needed
+    "MAX_TOKENS": 600,
+    "USE_AUTH": False,  # Set to True if your endpoint requires auth
+    "API_TYPE": "anthropic"  # Options: "anthropic", "llama", "openai", "custom"
+}
+
+# Alternative LLM configs (uncomment as needed):
+# For Llama:
+# LLM_CONFIG = {
+#     "API_URL": "https://your-llama-endpoint.com/generate",
+#     "MODEL": "llama-2-70b-chat",
+#     "USERNAME": "your_username_here",
+#     "PASSWORD": "your_password_here", 
+#     "MAX_TOKENS": 600,
+#     "USE_AUTH": True,
+#     "API_TYPE": "llama"
+# }
+
+# For OpenAI:
+# LLM_CONFIG = {
+#     "API_URL": "https://api.openai.com/v1/chat/completions",
+#     "MODEL": "gpt-4",
+#     "API_KEY": "your_api_key_here",
+#     "MAX_TOKENS": 600,
+#     "USE_AUTH": False,
+#     "API_TYPE": "openai"
+# }
+
+# =============================================================================
+# PAGE CONFIGURATION
+# =============================================================================
+st.set_page_config(
+    page_title="Healthcare Payer Analytics PoC",
+    page_icon="🏥",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# =============================================================================
+# SESSION STATE INITIALIZATION
+# =============================================================================
+if 'chat_history' not in st.session_state:
+    st.session_state.chat_history = [
+        {"role": "assistant", "content": "Hello! I'm your Healthcare Payer Analytics Assistant. Ask me about member payment patterns, enrollment data, and delinquency trends."}
+    ]
+
+if 'mock_data' not in st.session_state:
+    st.session_state.mock_data = None
+
+# =============================================================================
+# DATA GENERATION FUNCTIONS
+# =============================================================================
+@st.cache_data
+def generate_mock_data():
+    """Generate realistic mock healthcare payer data"""
+    np.random.seed(42)
+    
+    # Payment risk data
+    age_groups = ['18-30', '31-45', '46-60', '60+']
+    risk_levels = ['High Risk', 'Medium Risk', 'Low Risk']
+    payment_data = []
+    
+    for age in age_groups:
+        for risk in risk_levels:
+            base_count = 800 if age in ['31-45', '46-60'] else 500
+            risk_multiplier = {'High Risk': 0.6, 'Medium Risk': 1.2, 'Low Risk': 1.8}[risk]
+            
+            payment_data.append({
+                'age_group': age,
+                'risk_segment': risk,
+                'member_count': int(base_count * risk_multiplier * (0.8 + np.random.random() * 0.4)),
+                'avg_premium': int(250 + np.random.normal(100, 30)),
+                'avg_days_late': int({'High Risk': 45, 'Medium Risk': 20, 'Low Risk': 8}[risk] + np.random.normal(0, 5)),
+                'delinquency_rate': {'High Risk': 0.35, 'Medium Risk': 0.18, 'Low Risk': 0.05}[risk],
+                'total_outstanding': int(np.random.uniform(50000, 200000))
+            })
+    
+    # Enrollment funnel
+    enrollment_funnel = [
+        {'stage': 'Started Application', 'count': 10000, 'percentage': 100.0},
+        {'stage': 'Personal Info Complete', 'count': 8500, 'percentage': 85.0},
+        {'stage': 'Plan Selected', 'count': 7200, 'percentage': 72.0},
+        {'stage': 'Payment Info Added', 'count': 6800, 'percentage': 68.0},
+        {'stage': 'Enrollment Complete', 'count': 6100, 'percentage': 61.0}
+    ]
+    
+    return {
+        'payment_data': pd.DataFrame(payment_data),
+        'enrollment_funnel': pd.DataFrame(enrollment_funnel)
+    }
+
+# =============================================================================
+# LLM INTEGRATION FUNCTIONS
+# =============================================================================
+def call_llm_api(user_message, data_context):
+    """Flexible LLM API caller that works with different endpoints"""
+    try:
+        # Prepare data summary
+        payment_summary = data_context['payment_data'].groupby('risk_segment').agg({
+            'member_count': 'sum',
+            'avg_days_late': 'mean',
+            'delinquency_rate': 'mean',
+            'total_outstanding': 'sum'
+        }).round(2)
+        
+        total_members = data_context['payment_data']['member_count'].sum()
+        completion_rate = data_context['enrollment_funnel'].iloc[-1]['percentage']
+        total_outstanding = data_context['payment_data']['total_outstanding'].sum()
+        
+        context_prompt = f"""
+        You are a healthcare payer data analyst assistant. Answer questions based on this data:
+
+        MEMBER PAYMENT DATA:
+        - Total Active Members: {total_members:,}
+        - Total Outstanding Premiums: ${total_outstanding:,}
+        - High Risk: {payment_summary.loc['High Risk', 'member_count']:,} members, avg {payment_summary.loc['High Risk', 'avg_days_late']:.0f} days late
+        - Medium Risk: {payment_summary.loc['Medium Risk', 'member_count']:,} members, avg {payment_summary.loc['Medium Risk', 'avg_days_late']:.0f} days late
+        - Low Risk: {payment_summary.loc['Low Risk', 'member_count']:,} members, avg {payment_summary.loc['Low Risk', 'avg_days_late']:.0f} days late
+        
+        ENROLLMENT DATA:
+        - Enrollment Completion Rate: {completion_rate}%
+        - Started Applications: {data_context['enrollment_funnel'].iloc[0]['count']:,}
+        - Completed Enrollments: {data_context['enrollment_funnel'].iloc[-1]['count']:,}
+        
+        User Question: {user_message}
+        
+        Provide a helpful, data-driven response with specific numbers and actionable insights.
+        """
+        
+        # Call appropriate API based on configuration
+        if LLM_CONFIG["API_TYPE"] == "anthropic":
+            return call_anthropic_api(context_prompt)
+        elif LLM_CONFIG["API_TYPE"] == "llama":
+            return call_llama_api(context_prompt)
+        elif LLM_CONFIG["API_TYPE"] == "openai":
+            return call_openai_api(context_prompt)
+        else:
+            return call_custom_api(context_prompt)
+            
+    except Exception as e:
+        return f"I'm having trouble processing your question right now. Please try again. (Error: {str(e)})"
+
+def call_anthropic_api(prompt):
+    """Call Anthropic Claude API"""
+    headers = {"Content-Type": "application/json"}
+    data = {
+        "model": LLM_CONFIG["MODEL"],
+        "max_tokens": LLM_CONFIG["MAX_TOKENS"],
+        "messages": [{"role": "user", "content": prompt}]
+    }
+    
+    response = requests.post(LLM_CONFIG["API_URL"], headers=headers, json=data)
+    if response.status_code == 200:
+        return response.json()['content'][0]['text']
+    else:
+        return f"API Error: {response.status_code}"
+
+def call_llama_api(prompt):
+    """Call Llama API with basic auth"""
+    headers = {"Content-Type": "application/json"}
+    data = {
+        "prompt": prompt,
+        "max_tokens": LLM_CONFIG["MAX_TOKENS"],
+        "temperature": 0.1
+    }
+    
+    auth = HTTPBasicAuth(LLM_CONFIG["USERNAME"], LLM_CONFIG["PASSWORD"]) if LLM_CONFIG["USE_AUTH"] else None
+    response = requests.post(LLM_CONFIG["API_URL"], headers=headers, json=data, auth=auth)
+    
+    if response.status_code == 200:
+        return response.json().get('text', 'No response text found')
+    else:
+        return f"API Error: {response.status_code}"
+
+def call_openai_api(prompt):
+    """Call OpenAI API"""
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {LLM_CONFIG['API_KEY']}"
+    }
+    data = {
+        "model": LLM_CONFIG["MODEL"],
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": LLM_CONFIG["MAX_TOKENS"]
+    }
+    
+    response = requests.post(LLM_CONFIG["API_URL"], headers=headers, json=data)
+    if response.status_code == 200:
+        return response.json()['choices'][0]['message']['content']
+    else:
+        return f"API Error: {response.status_code}"
+
+def call_custom_api(prompt):
+    """Call custom API - modify as needed"""
+    # Implement your custom API call here
+    return "Custom API integration - please implement based on your specific endpoint"
+
+# =============================================================================
+# VISUALIZATION FUNCTIONS
+# =============================================================================
+def create_d3_risk_chart(data):
+    """Create D3.js payment risk visualization - condensed version"""
+    chart_data = data.to_json(orient='records')
+    
+    return f"""
+    <div id="risk-chart"></div>
+    <script src="https://d3js.org/d3.v7.min.js"></script>
+    <script>
+        const data = {chart_data};
+        const margin = {{top: 40, right: 100, bottom: 60, left: 60}};
+        const width = 600 - margin.left - margin.right;
+        const height = 350 - margin.top - margin.bottom;
+        
+        const svg = d3.select("#risk-chart")
+            .append("svg")
+            .attr("width", width + margin.left + margin.right)
+            .attr("height", height + margin.top + margin.bottom)
+            .append("g")
+            .attr("transform", `translate(${{margin.left}},${{margin.top}})`);
+        
+        const xScale = d3.scaleBand()
+            .domain([...new Set(data.map(d => d.age_group))])
+            .range([0, width])
+            .padding(0.2);
+            
+        const yScale = d3.scaleLinear()
+            .domain([0, d3.max(data, d => d.member_count)])
+            .range([height, 0]);
+            
+        const colorScale = d3.scaleOrdinal()
+            .domain(['High Risk', 'Medium Risk', 'Low Risk'])
+            .range(['#dc3545', '#ffc107', '#28a745']);
+        
+        // Create bars
+        data.forEach(d => {{
+            svg.append("rect")
+                .attr("x", xScale(d.age_group))
+                .attr("y", yScale(d.member_count))
+                .attr("width", xScale.bandwidth())
+                .attr("height", height - yScale(d.member_count))
+                .attr("fill", colorScale(d.risk_segment))
+                .attr("opacity", 0.8);
+        }});
+        
+        // Add axes
+        svg.append("g")
+            .attr("transform", `translate(0,${{height}})`)
+            .call(d3.axisBottom(xScale));
+            
+        svg.append("g")
+            .call(d3.axisLeft(yScale));
+            
+        // Title
+        svg.append("text")
+            .attr("x", width/2)
+            .attr("y", -10)
+            .attr("text-anchor", "middle")
+            .style("font-weight", "bold")
+            .text("Payment Risk by Age Group");
+    </script>
+    """
+
+# =============================================================================
+# MAIN APPLICATION
+# =============================================================================
+def main():
+    # Initialize data
+    if st.session_state.mock_data is None:
+        st.session_state.mock_data = generate_mock_data()
+    
+    data = st.session_state.mock_data
+    
+    # Header
+    st.title("🏥 Healthcare Payer Analytics PoC")
+    st.markdown("**Interactive Dashboard with AI-Powered Analytics**")
+    
+    # Sidebar configuration
+    st.sidebar.title("⚙️ Configuration")
+    st.sidebar.markdown(f"**Current LLM**: {LLM_CONFIG['API_TYPE'].title()}")
+    st.sidebar.markdown(f"**Model**: {LLM_CONFIG['MODEL']}")
+    
+    # Navigation
+    st.sidebar.title("📊 Navigation")
+    page = st.sidebar.radio("Select View", ["Dashboard", "AI Assistant", "Data Export"])
+    
+    # =============================================================================
+    # DASHBOARD PAGE
+    # =============================================================================
+    if page == "Dashboard":
+        # KPIs
+        col1, col2, col3, col4 = st.columns(4)
+        total_members = data['payment_data']['member_count'].sum()
+        total_outstanding = data['payment_data']['total_outstanding'].sum()
+        completion_rate = data['enrollment_funnel'].iloc[-1]['percentage']
+        high_risk_members = data['payment_data'][data['payment_data']['risk_segment'] == 'High Risk']['member_count'].sum()
+        
+        col1.metric("Total Members", f"{total_members:,}")
+        col2.metric("Outstanding", f"${total_outstanding/1000000:.1f}M")
+        col3.metric("Completion Rate", f"{completion_rate}%")
+        col4.metric("High Risk", f"{high_risk_members:,}")
+        
+        # Charts
+        col_left, col_right = st.columns([3, 2])
+        
+        with col_left:
+            st.subheader("Payment Risk Analysis")
+            d3_chart = create_d3_risk_chart(data['payment_data'])
+            components.html(d3_chart, height=420)
+        
+        with col_right:
+            st.subheader("Enrollment Funnel")
+            fig = go.Figure(go.Funnel(
+                y = data['enrollment_funnel']['stage'],
+                x = data['enrollment_funnel']['count'],
+                textinfo = "value+percent initial"
+            ))
+            fig.update_layout(height=400)
+            st.plotly_chart(fig, use_container_width=True)
+    
+    # =============================================================================
+    # AI ASSISTANT PAGE
+    # =============================================================================
+    elif page == "AI Assistant":
+        st.subheader("🤖 Ask Questions About Your Data")
+        
+        # Display chat
+        for message in st.session_state.chat_history:
+            with st.chat_message(message["role"]):
+                st.write(message["content"])
+        
+        # Chat input
+        user_input = st.chat_input("Ask about delinquency, enrollment, or member segments...")
+        
+        if user_input:
+            st.session_state.chat_history.append({"role": "user", "content": user_input})
+            
+            with st.spinner("Analyzing data..."):
+                ai_response = call_llm_api(user_input, data)
+            
+            st.session_state.chat_history.append({"role": "assistant", "content": ai_response})
+            st.rerun()
+        
+        # Quick questions
+        st.subheader("💡 Quick Questions")
+        col1, col2, col3 = st.columns(3)
+        
+        quick_questions = [
+            ("Risk Analysis", "Which age group has the highest delinquency risk?"),
+            ("Enrollment Issues", "Where do we lose people in enrollment?"),
+            ("Action Items", "What should we prioritize to reduce delinquency?")
+        ]
+        
+        for i, (title, question) in enumerate(quick_questions):
+            with [col1, col2, col3][i]:
+                if st.button(title, key=f"quick_{i}"):
+                    st.session_state.chat_history.append({"role": "user", "content": question})
+                    ai_response = call_llm_api(question, data)
+                    st.session_state.chat_history.append({"role": "assistant", "content": ai_response})
+                    st.rerun()
+    
+    # =============================================================================
+    # DATA EXPORT PAGE
+    # =============================================================================
+    else:
+        st.subheader("📈 Data Export & Summary")
+        
+        # Summary table
+        st.write("**Payment Risk Summary:**")
+        summary = data['payment_data'].pivot_table(
+            index='age_group', 
+            columns='risk_segment', 
+            values='member_count', 
+            fill_value=0
+        )
+        st.dataframe(summary, use_container_width=True)
+        
+        # Export
+        csv = data['payment_data'].to_csv(index=False)
+        st.download_button(
+            "📥 Download Data",
+            data=csv,
+            file_name=f"healthcare_analytics_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv"
+        )
+
+if __name__ == "__main__":
+    main()
